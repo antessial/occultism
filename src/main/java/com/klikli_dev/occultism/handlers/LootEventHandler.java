@@ -31,13 +31,13 @@ import com.klikli_dev.occultism.util.CuriosUtil;
 import com.klikli_dev.occultism.util.FamiliarUtil;
 import com.klikli_dev.occultism.util.ItemNBTUtil;
 import com.klikli_dev.occultism.util.OtherworldUtil;
+import com.klikli_dev.occultism.util.RandomUtil;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.util.TriState;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.Entity.RemovalReason;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
@@ -59,6 +59,9 @@ import net.neoforged.neoforge.event.level.block.BreakBlockEvent;
 @EventBusSubscriber(modid = Occultism.MODID)
 public class LootEventHandler {
 
+    private static final int BLACKSMITH_REPAIR_PER_CHARGE = 2;
+    private static final long NO_REPAIR_TARGET = -1;
+
     @SubscribeEvent
     public static void onExpDrop(LivingExperienceDropEvent event) {
         if (event.getDroppedExperience() == 0)
@@ -75,60 +78,63 @@ public class LootEventHandler {
 
     @SubscribeEvent
     public static void giveStoneToBlacksmith(Pre event) {
+        double chargesPerStone = Occultism.SERVER_CONFIG.familiar.blacksmithFamiliarRepairChance.get();
+        if (chargesPerStone <= 0)
+            return;
+
         ItemEntity entity = event.getItemEntity();
         ItemStack stack = entity.getItem();
-
-        if ((event.canPickup().isDefault() && event.getItemEntity().hasPickUpDelay())
-                || event.canPickup().isFalse())
-            return;
         if (!(stack.is(Tags.Items.COBBLESTONES) || stack.is(Tags.Items.STONES)))
             return;
 
-        Player player = event.getPlayer();
-
-        if (!FamiliarUtil.isFamiliarEnabled(player, OccultismEntities.BLACKSMITH_FAMILIAR.get())
-                || !FamiliarUtil.hasFamiliar(player, OccultismEntities.BLACKSMITH_FAMILIAR.get()))
+        var pickup = event.canPickup();
+        if (pickup.isFalse() || (pickup.isDefault() && entity.hasPickUpDelay()))
             return;
 
-        int amount = stack.getCount();
-        double repairChance = Occultism.SERVER_CONFIG.familiar.blacksmithFamiliarRepairChance.get();
-        double chance = repairChance * amount;
-        if (chance > 1) {
-            if (repairEquipment(player, 2 * (int) (amount*repairChance)) > 0) {
-                event.setCanPickup(TriState.FALSE);
-                entity.remove(RemovalReason.DISCARDED);
-            }
-        } else if (player.getRandom().nextDouble() < chance) {
-            if (repairEquipment(player, 2 * amount) > 0) {
-                event.setCanPickup(TriState.FALSE);
-                entity.remove(RemovalReason.DISCARDED);
-            }
-        } else {
-            for (ItemStack test : player.getInventory().getNonEquipmentItems()) {
-                if (!test.isDamaged())
-                    continue;
-                event.setCanPickup(TriState.FALSE);
-                entity.remove(RemovalReason.DISCARDED);
-                break;
-            }
+        Player player = event.getPlayer();
+        var target = entity.getTarget();
+        if (target != null && !target.equals(player.getUUID()))
+            return; // stack meant for other player
+
+        var blacksmith = OccultismEntities.BLACKSMITH_FAMILIAR.get();
+        if (!FamiliarUtil.isFamiliarEnabled(player, blacksmith) || !FamiliarUtil.hasFamiliar(player, blacksmith))
+            return;
+
+        long charges = (long) RandomUtil.stochasticRound(stack.getCount() * chargesPerStone, player.getRandom());
+        long repairBudget = Math.min(charges, Long.MAX_VALUE / BLACKSMITH_REPAIR_PER_CHARGE)
+                * BLACKSMITH_REPAIR_PER_CHARGE;
+        long remainingRepair = repairEquipment(player, repairBudget);
+        if (remainingRepair == NO_REPAIR_TARGET)
+            return;
+
+        long chargesUsed = Math.ceilDiv(repairBudget - remainingRepair, BLACKSMITH_REPAIR_PER_CHARGE);
+        // An eligible repair attempt consumes the offered stones even if the roll grants no charges.
+        int stonesUsed = repairBudget == 0 ? stack.getCount()
+                : (int) Math.min(stack.getCount(), Math.ceil(chargesUsed / chargesPerStone));
+
+        stack.shrink(stonesUsed);
+        if (stack.isEmpty()) {
+            event.setCanPickup(TriState.FALSE);
+            entity.discard();
         }
     }
 
-    private static int repairEquipment(Player player, int amount) {
-        int repaired = 0;
+    private static long repairEquipment(Player player, long remainingRepair) {
+        boolean hasRepairTarget = false;
         for (ItemStack stack : player.getInventory().getNonEquipmentItems()) {
             if (!stack.isDamaged())
                 continue;
 
+            hasRepairTarget = true;
             int damage = stack.getDamageValue();
-            int repair = Math.min(damage, amount);
-            stack.setDamageValue(damage - repair);
-            amount -= repair;
-            repaired += damage;
-            if (amount <= 0)
+            int repair = (int) Math.min(damage, remainingRepair);
+            if (repair > 0)
+                stack.setDamageValue(damage - repair);
+            remainingRepair -= repair;
+            if (remainingRepair == 0)
                 break;
         }
-        return repaired;
+        return hasRepairTarget ? remainingRepair : NO_REPAIR_TARGET;
     }
 
     @SubscribeEvent
